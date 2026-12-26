@@ -22,26 +22,24 @@ def make_synthetic_3d_phase(size: int = 64, seed: int = 42) -> np.ndarray:
     zz, yy, xx = np.mgrid[0:size, 0:size, 0:size].astype(np.float64)
 
     vol = np.zeros((size, size, size), dtype=np.float64)
-    # طبقتان أفقيتان تحاكيان بنية طبقية / 2D-layered testbed
-    for z0, amp in [(size * 0.36, 0.45), (size * 0.64, 0.35)]:
-        vol += amp * np.exp(-0.5 * ((zz - z0) / 2.2) ** 2)
+    for z0, amp in [(size * 0.36, 0.35), (size * 0.64, 0.25)]:
+        vol += amp * np.exp(-0.5 * ((zz - z0) / 2.4) ** 2)
 
-    # نوى محلية في 3D لاختبار أثر الوتد المفقود (missing wedge)
     blobs = [
-        (0.45, 0.42, 0.50, 5.0, 0.85),
-        (0.58, 0.60, 0.48, 4.5, -0.55),
-        (0.50, 0.52, 0.62, 4.0, 0.65),
+        (0.45, 0.42, 0.50, 5.2, 0.85),
+        (0.58, 0.60, 0.48, 4.8, -0.55),
+        (0.50, 0.52, 0.62, 4.2, 0.65),
     ]
     for rz, ry, rx, rad, val in blobs:
         r2 = (xx - size * rx) ** 2 + (yy - size * ry) ** 2 + (zz - size * rz) ** 2
         vol += val * np.exp(-0.5 * r2 / (rad**2))
 
-    vol += rng.normal(0.0, 0.015, size=vol.shape)
+    vol += rng.normal(0.0, 0.01, size=vol.shape)
     return gaussian_filter(vol, sigma=0.7)
 
 
 def make_probe(
-    probe_size: int = 24, defocus_sigma: float = 4.5, phase_gain: float = 0.35
+    probe_size: int = 24, defocus_sigma: float = 5.0, phase_gain: float = 0.25
 ) -> np.ndarray:
     yy, xx = np.mgrid[0:probe_size, 0:probe_size].astype(np.float64)
     c = (probe_size - 1) / 2.0
@@ -67,7 +65,7 @@ def simulate_poisson_diffraction(
         patch = obj[y : y + ph, x : x + pw]
         exit_wave = patch * probe
         intensity = np.abs(fft2(exit_wave)) ** 2
-        scale = photons / max(np.sum(intensity), 1e-12)
+        scale = photons / max(float(np.sum(intensity)), 1e-12)
         noisy_counts = rng.poisson(intensity * scale).astype(np.float64)
         if readout_sigma > 0:
             noisy_counts = np.maximum(
@@ -82,10 +80,10 @@ def epie_2d(
     positions,
     obj_shape,
     probe_init: np.ndarray,
-    iterations: int = 35,
-    alpha: float = 0.8,
-    probe_update_start_iter: int = 5,
-    beta_probe: float = 0.15,
+    iterations: int = 40,
+    alpha: float = 0.85,
+    probe_update_start_iter: int = 8,
+    beta_probe: float = 0.1,
 ):
     obj = np.ones(obj_shape, dtype=np.complex128)
     probe = probe_init.copy().astype(np.complex128)
@@ -122,105 +120,82 @@ def epie_2d(
 
 
 def align_phase_to_reference(rec: np.ndarray, ref_phase: np.ndarray) -> np.ndarray:
-    """إزالة الانزياح العام للطور (global phase offset) مع الحفاظ على التدرج النسبي."""
+    """إزالة الانزياح العام للطور مع الحفاظ على التباين النسبي."""
     rec_phase = np.angle(rec)
     diff = np.angle(np.exp(1j * (rec_phase - ref_phase)))
     offset = np.angle(np.mean(np.exp(1j * diff)))
     return np.angle(np.exp(1j * (rec_phase - offset)))
 
 
-def sinogram_from_slice(slice_2d: np.ndarray, angles_deg: np.ndarray) -> np.ndarray:
-    if HAS_SKIMAGE:
-        return radon(slice_2d, theta=angles_deg, circle=True)
-    from scipy.ndimage import rotate
+def build_sinograms_per_y(vol_3d: np.ndarray, angles_deg: np.ndarray) -> np.ndarray:
+    """إرجاع مصفوفة سينوغرامات بشكل (height, n_bins, n_angles) لكل مقطع y."""
+    _, height, _ = vol_3d.shape
+    n_angles = len(angles_deg)
+    sinograms = []
 
-    cols = []
-    for deg in angles_deg:
-        rot = rotate(slice_2d, angle=deg, reshape=False, order=1)
-        cols.append(rot.sum(axis=0))
-    return np.column_stack(cols)
+    for y in range(height):
+        if HAS_SKIMAGE:
+            sino = radon(vol_3d[:, y, :], theta=angles_deg, circle=True)
+        else:
+            from scipy.ndimage import rotate
+
+            cols = [
+                rotate(vol_3d[:, y, :], angle=deg, reshape=False, order=1).sum(axis=0)
+                for deg in angles_deg
+            ]
+            sino = np.column_stack(cols)
+        sinograms.append(sino)
+
+    return np.asarray(sinograms, dtype=np.float64)
 
 
-def reconstruct_slice_from_sinogram(
-    sino: np.ndarray, angles_deg: np.ndarray, size: int, filter_name: str = "shepp-logan"
+def reconstruct_3d_from_sinograms(
+    sinograms: np.ndarray, angles_deg: np.ndarray, size: int, filter_name: str = "shepp-logan"
 ) -> np.ndarray:
-    if HAS_SKIMAGE:
-        return iradon(
-            sino, theta=angles_deg, output_size=size, filter_name=filter_name, circle=True
-        )
-    from scipy.ndimage import rotate
+    """إعادة بناء 3D من (height, n_bins, n_angles) عبر iradon لكل مقطع y."""
+    height, _, _ = sinograms.shape
+    vol_rec = np.zeros((size, height, size), dtype=np.float64)
 
-    rec = np.zeros((size, size), dtype=np.float64)
-    n = len(angles_deg)
-    for i, deg in enumerate(angles_deg):
-        slab = np.repeat(sino[:, i : i + 1].T, size, axis=0)
-        rec += rotate(slab, angle=-deg, reshape=False, order=1) / max(n, 1)
-    return rec
+    for y in range(height):
+        sino = sinograms[y]
+        if HAS_SKIMAGE:
+            vol_rec[:, y, :] = iradon(
+                sino, theta=angles_deg, output_size=size, filter_name=filter_name, circle=True
+            )
+        else:
+            from scipy.ndimage import rotate
 
+            rec = np.zeros((size, size), dtype=np.float64)
+            for i, deg in enumerate(angles_deg):
+                slab = np.repeat(sino[:, i : i + 1].T, size, axis=0)
+                rec += rotate(slab, angle=-deg, reshape=False, order=1) / max(len(angles_deg), 1)
+            vol_rec[:, y, :] = rec
 
-def register_projections_2d(projs: np.ndarray) -> np.ndarray:
-    """محاذاة فرعية للبكسل بين الإسقاطات المتجاورة عند تفعيل محاكاة الانزياح."""
-    if not HAS_SKIMAGE or len(projs) <= 1:
-        return projs
-    aligned = projs.copy()
-    mid = len(projs) // 2
-    for i in range(mid - 1, -1, -1):
-        shift_vec, _, _ = phase_cross_correlation(aligned[i + 1], aligned[i], upsample_factor=10)
-        aligned[i] = shift(aligned[i], shift=shift_vec, mode="nearest")
-    for i in range(mid + 1, len(projs)):
-        shift_vec, _, _ = phase_cross_correlation(aligned[i - 1], aligned[i], upsample_factor=10)
-        aligned[i] = shift(aligned[i], shift=shift_vec, mode="nearest")
-    return aligned
+    return vol_rec
 
 
-def apply_tilt_jitter(projs: np.ndarray, jitter_px: float, rng: np.random.Generator) -> np.ndarray:
-    """إضافة انزياح عشوائي محدود بين الزوايا لاختبار المحاذاة."""
+def apply_tilt_jitter(sinograms: np.ndarray, jitter_px: float, rng: np.random.Generator) -> np.ndarray:
     if jitter_px <= 0:
-        return projs
-    out = np.empty_like(projs)
-    for i in range(len(projs)):
-        dy, dx = rng.uniform(-jitter_px, jitter_px, size=2)
-        out[i] = shift(projs[i], shift=(dy, dx), mode="nearest")
+        return sinograms
+    out = sinograms.copy()
+    for a_idx in range(out.shape[2]):
+        dy, ds = rng.uniform(-jitter_px, jitter_px, size=2)
+        out[:, :, a_idx] = shift(out[:, :, a_idx], shift=(dy, ds), mode="nearest")
     return out
 
 
-def build_tilt_projections_3d(vol_3d: np.ndarray, angles_deg: np.ndarray) -> np.ndarray:
-    """توليد سلسلة إسقاطات (n_angles, height, width) لكل زاوية عبر Radon في مستوى (z, x)."""
-    depth, height, width = vol_3d.shape
-    n_angles = len(angles_deg)
-    projs = np.zeros((n_angles, height, width), dtype=np.float64)
-
-    for y in range(height):
-        # sinogram شكلها (detector_bins, n_angles)
-        sino = sinogram_from_slice(vol_3d[:, y, :], angles_deg)
-        bins = sino.shape[0]
-        # إعادة أخذ/مواءمة البينات إلى عرض ثابت (width) للحفاظ على واجهة 2D ePIE
-        x_src = np.linspace(0.0, bins - 1.0, bins)
-        x_dst = np.linspace(0.0, bins - 1.0, width)
-        for a_idx in range(n_angles):
-            projs[a_idx, y, :] = np.interp(x_dst, x_src, sino[:, a_idx])
-    return projs
-
-
-def reconstruct_3d_from_projections(
-    projs: np.ndarray, angles_deg: np.ndarray, size: int, filter_name: str = "shepp-logan"
-) -> np.ndarray:
-    """إعادة بناء 3D من سلسلة الإسقاطات عبر iradon لكل مقطع y."""
-    n_angles, height, width = projs.shape
-    vol_rec = np.zeros((size, height, width), dtype=np.float64)
-    bins = int(np.ceil(np.sqrt(2.0) * size)) if HAS_SKIMAGE else width
-    x_src = np.linspace(0.0, width - 1.0, width)
-    x_dst = np.linspace(0.0, bins - 1.0, bins)
-
-    for y in range(height):
-        sino_y = np.zeros((bins, n_angles), dtype=np.float64)
-        for a_idx in range(n_angles):
-            profile = gaussian_filter(projs[a_idx, y, :], sigma=0.6)
-            sino_y[:, a_idx] = np.interp(x_dst, x_src, profile)
-        vol_rec[:, y, :] = reconstruct_slice_from_sinogram(
-            sino_y, angles_deg, size, filter_name=filter_name
-        )
-    return vol_rec
+def register_sinograms(sinograms: np.ndarray) -> np.ndarray:
+    if not HAS_SKIMAGE or sinograms.shape[2] <= 1:
+        return sinograms
+    aligned = sinograms.copy()
+    mid = aligned.shape[2] // 2
+    for i in range(mid - 1, -1, -1):
+        shift_vec, _, _ = phase_cross_correlation(aligned[:, :, i + 1], aligned[:, :, i], upsample_factor=10)
+        aligned[:, :, i] = shift(aligned[:, :, i], shift=shift_vec, mode="nearest")
+    for i in range(mid + 1, aligned.shape[2]):
+        shift_vec, _, _ = phase_cross_correlation(aligned[:, :, i - 1], aligned[:, :, i], upsample_factor=10)
+        aligned[:, :, i] = shift(aligned[:, :, i], shift=shift_vec, mode="nearest")
+    return aligned
 
 
 def safe_pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
@@ -230,6 +205,19 @@ def safe_pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
     if denom <= 1e-12:
         return 0.0
     return float(np.dot(a_f, b_f) / denom)
+
+
+def pad_or_crop_2d(arr: np.ndarray, target_size: int) -> np.ndarray:
+    h, w = arr.shape
+    out = np.zeros((target_size, target_size), dtype=arr.dtype)
+    ch = min(h, target_size)
+    cw = min(w, target_size)
+    oh = (target_size - ch) // 2
+    ow = (target_size - cw) // 2
+    ih = (h - ch) // 2
+    iw = (w - cw) // 2
+    out[oh : oh + ch, ow : ow + cw] = arr[ih : ih + ch, iw : iw + cw]
+    return out
 
 
 def run_experiment(args: argparse.Namespace) -> None:
@@ -242,7 +230,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     assert len(coords) > 0, "Check size, probe_size, and step."
     positions = [(y, x) for y in coords for x in coords]
 
-    probe_true = make_probe(probe_size=probe_size, defocus_sigma=4.5, phase_gain=0.35)
+    probe_true = make_probe(probe_size=probe_size, defocus_sigma=4.8, phase_gain=0.30)
     probe_guess = make_probe(probe_size=probe_size, defocus_sigma=5.0, phase_gain=0.25)
 
     scenarios = [
@@ -256,27 +244,30 @@ def run_experiment(args: argparse.Namespace) -> None:
     last_fig_data = []
 
     for name, angles in scenarios:
-        seed_proj_rmse = []
-        seed_raw_rmse = []
-        seed_cal_rmse = []
+        seed_sino_rmse = []
         seed_oracle_rmse = []
-        seed_corr = []
+        seed_raw_rmse = []
+        seed_corr_true = []
+        seed_corr_oracle = []
         seed_fourier_final = []
 
         for seed in seeds:
             rng = np.random.default_rng(seed)
             vol_true = make_synthetic_3d_phase(size=size, seed=seed)
 
-            true_projs = build_tilt_projections_3d(vol_true, angles)
-            # معايرة النطاق الطوري بشكل معتدل للحفاظ على التباين الداخلي للنوى
-            scale_factor = 1.2 / max(float(np.percentile(np.abs(true_projs), 99)), 1e-6)
-            true_projs_scaled = true_projs * scale_factor
+            true_sinos = build_sinograms_per_y(vol_true, angles)  # (size, n_bins, n_angles)
+            scale_factor = 0.8 / max(float(np.percentile(np.abs(true_sinos), 99)), 1e-6)
+            true_sinos_scaled = true_sinos * scale_factor
             vol_true_scaled = vol_true * scale_factor
 
-            epie_projs = []
+            epie_sinos = np.zeros_like(true_sinos_scaled)
             fourier_finals = []
-            for proj in true_projs_scaled:
-                obj_complex = np.exp(1j * proj)
+
+            for a_idx in range(len(angles)):
+                sino_2d = true_sinos_scaled[:, :, a_idx]
+                patch_2d = pad_or_crop_2d(sino_2d, size)
+                obj_complex = np.exp(1j * patch_2d)
+
                 amps = simulate_poisson_diffraction(
                     obj_complex, probe_true, positions, args.photons, args.readout_sigma, rng
                 )
@@ -288,65 +279,68 @@ def run_experiment(args: argparse.Namespace) -> None:
                     iterations=args.iterations,
                     probe_update_start_iter=args.probe_start_iter,
                 )
-                aligned_phase = align_phase_to_reference(rec_obj, proj)
-                epie_projs.append(aligned_phase)
+                aligned_patch = align_phase_to_reference(rec_obj, patch_2d)
+                # إعادة مطابقة النطاق الخطي للسينوغرام عبر معايرة بسيطة لكل زاوية
+                rec_sino = pad_or_crop_2d(aligned_patch, sino_2d.shape[0]) if sino_2d.shape[0] > size else aligned_patch[: sino_2d.shape[0], : sino_2d.shape[1]]
+                if rec_sino.shape != sino_2d.shape:
+                    tmp = np.zeros_like(sino_2d)
+                    h_min = min(tmp.shape[0], aligned_patch.shape[0])
+                    w_min = min(tmp.shape[1], aligned_patch.shape[1])
+                    tmp[:h_min, :w_min] = aligned_patch[:h_min, :w_min]
+                    rec_sino = tmp
+
+                epie_sinos[:, :, a_idx] = rec_sino
                 fourier_finals.append(f_errs[-1])
 
-            epie_projs = np.asarray(epie_projs)
             if args.simulate_jitter:
-                epie_projs = apply_tilt_jitter(epie_projs, jitter_px=args.jitter_px, rng=rng)
-                epie_projs = register_projections_2d(epie_projs)
+                epie_sinos = apply_tilt_jitter(epie_sinos, jitter_px=args.jitter_px, rng=rng)
+                epie_sinos = register_sinograms(epie_sinos)
 
-            vol_oracle = reconstruct_3d_from_projections(
-                true_projs_scaled, angles, size, filter_name=args.fbp_filter
+            vol_oracle = reconstruct_3d_from_sinograms(
+                true_sinos_scaled, angles, size, filter_name=args.fbp_filter
             )
-            vol_epie = reconstruct_3d_from_projections(
-                epie_projs, angles, size, filter_name=args.fbp_filter
+            vol_epie = reconstruct_3d_from_sinograms(
+                epie_sinos, angles, size, filter_name=args.fbp_filter
             )
 
-            # معايرة خطية اختيارية للمقارنة المرجعية فقط (لا تحل محل raw RMSE)
-            slope, intercept = np.polyfit(vol_epie.ravel(), vol_oracle.ravel(), 1)
-            vol_epie_cal = slope * vol_epie + intercept
-
-            proj_rmse = float(np.sqrt(np.mean((epie_projs - true_projs_scaled) ** 2)))
+            sino_rmse = float(np.sqrt(np.mean((epie_sinos - true_sinos_scaled) ** 2)))
             oracle_rmse = float(np.sqrt(np.mean((vol_oracle - vol_true_scaled) ** 2)))
             raw_rmse = float(np.sqrt(np.mean((vol_epie - vol_true_scaled) ** 2)))
-            cal_rmse = float(np.sqrt(np.mean((vol_epie_cal - vol_true_scaled) ** 2)))
-            corr = safe_pearson_corr(vol_epie, vol_true_scaled)
+            corr_true = safe_pearson_corr(vol_epie, vol_true_scaled)
+            corr_oracle = safe_pearson_corr(vol_epie, vol_oracle)
 
-            seed_proj_rmse.append(proj_rmse)
+            seed_sino_rmse.append(sino_rmse)
             seed_oracle_rmse.append(oracle_rmse)
             seed_raw_rmse.append(raw_rmse)
-            seed_cal_rmse.append(cal_rmse)
-            seed_corr.append(corr)
+            seed_corr_true.append(corr_true)
+            seed_corr_oracle.append(corr_oracle)
             seed_fourier_final.append(float(np.mean(fourier_finals)))
 
             if seed == seeds[0]:
                 last_fig_data.append(
-                    (name, angles, vol_true_scaled, vol_oracle, vol_epie, raw_rmse, oracle_rmse, corr)
+                    (name, angles, vol_true_scaled, vol_oracle, vol_epie, raw_rmse, oracle_rmse, corr_true, corr_oracle)
                 )
 
         stats = {
             "n_tilts": int(len(angles)),
-            "proj_phase_rmse_mean": float(np.mean(seed_proj_rmse)),
-            "proj_phase_rmse_std": float(np.std(seed_proj_rmse)),
+            "sino_rmse_mean": float(np.mean(seed_sino_rmse)),
             "oracle_3d_rmse_mean": float(np.mean(seed_oracle_rmse)),
             "raw_3d_rmse_mean": float(np.mean(seed_raw_rmse)),
             "raw_3d_rmse_std": float(np.std(seed_raw_rmse)),
-            "cal_3d_rmse_mean": float(np.mean(seed_cal_rmse)),
-            "corr_3d_mean": float(np.mean(seed_corr)),
+            "corr_true_mean": float(np.mean(seed_corr_true)),
+            "corr_oracle_mean": float(np.mean(seed_corr_oracle)),
             "fourier_rmse_mean": float(np.mean(seed_fourier_final)),
         }
         metrics_summary[name] = stats
         csv_rows.append([
             name,
             stats["n_tilts"],
-            f"{stats['proj_phase_rmse_mean']:.5f}",
+            f"{stats['sino_rmse_mean']:.5f}",
             f"{stats['oracle_3d_rmse_mean']:.5f}",
             f"{stats['raw_3d_rmse_mean']:.5f}",
             f"{stats['raw_3d_rmse_std']:.5f}",
-            f"{stats['cal_3d_rmse_mean']:.5f}",
-            f"{stats['corr_3d_mean']:.4f}",
+            f"{stats['corr_true_mean']:.4f}",
+            f"{stats['corr_oracle_mean']:.4f}",
             f"{stats['fourier_rmse_mean']:.5f}",
         ])
 
@@ -356,12 +350,12 @@ def run_experiment(args: argparse.Namespace) -> None:
         writer.writerow([
             "scenario",
             "n_tilts",
-            "proj_phase_rmse_mean",
+            "sino_rmse_mean",
             "oracle_3d_rmse_mean",
             "raw_3d_rmse_mean",
             "raw_3d_rmse_std",
-            "cal_3d_rmse_mean",
-            "corr_3d_mean",
+            "corr_true_mean",
+            "corr_oracle_mean",
             "fourier_rmse_mean",
         ])
         writer.writerows(csv_rows)
@@ -376,7 +370,7 @@ def run_experiment(args: argparse.Namespace) -> None:
 
     fig, axes = plt.subplots(len(last_fig_data), 3, figsize=(13.5, 8.4), constrained_layout=True)
     mid = size // 2
-    for row_idx, (name, angles, vol_true, vol_oracle, vol_epie, raw_rmse, oracle_rmse, corr) in enumerate(
+    for row_idx, (name, angles, vol_true, vol_oracle, vol_epie, raw_rmse, oracle_rmse, corr_true, corr_oracle) in enumerate(
         last_fig_data
     ):
         vmin = float(np.percentile(vol_true[mid], 2))
@@ -392,7 +386,8 @@ def run_experiment(args: argparse.Namespace) -> None:
 
         im2 = axes[row_idx, 2].imshow(vol_epie[mid], cmap="viridis", vmin=vmin, vmax=vmax)
         axes[row_idx, 2].set_title(
-            f"ePIE + FBP (raw)\nRMSE={raw_rmse:.3f} | r={corr:.2f}", parse_math=False
+            f"ePIE + FBP\nRMSE={raw_rmse:.3f} | r_true={corr_true:.2f} | r_ora={corr_oracle:.2f}",
+            parse_math=False,
         )
         fig.colorbar(im2, ax=axes[row_idx, 2], fraction=0.046, pad=0.04)
 
@@ -413,8 +408,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--step", type=int, default=8)
     parser.add_argument("--photons", type=float, default=5e4)
     parser.add_argument("--readout-sigma", type=float, default=0.5)
-    parser.add_argument("--iterations", type=int, default=30)
-    parser.add_argument("--probe-start-iter", type=int, default=5)
+    parser.add_argument("--iterations", type=int, default=40)
+    parser.add_argument("--probe-start-iter", type=int, default=8)
     parser.add_argument("--n-wide", type=int, default=25)
     parser.add_argument("--n-wedge", type=int, default=15)
     parser.add_argument("--fbp-filter", type=str, default="shepp-logan")
